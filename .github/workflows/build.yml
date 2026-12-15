@@ -1,8 +1,14 @@
 name: build
 
+# a push to a pull request is tested once, by the pull_request event
 on:
   push:
+    branches: [ master ]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 # a new push to the same branch or pull request cancels the old run
 concurrency:
@@ -50,12 +56,15 @@ jobs:
             globus-gridftp-server-progs globus-gass-copy-progs \
             globus-proxy-utils openssl
 
-      # Gfarm is built only when the commit of the branch is changed
+      # Gfarm is built only when the commit of the branch or the OS release
+      # is changed
       - name: get the commit of Gfarm
         id: gfarm
         env:
           GFARM_REF: ${{ matrix.gfarm }}
         run: |
+          . /etc/os-release
+          echo "os=$ID-$VERSION_ID" >> "$GITHUB_OUTPUT"
           commit=$(git ls-remote https://github.com/oss-tsukuba/gfarm.git \
             "refs/heads/$GFARM_REF" "refs/tags/$GFARM_REF" | head -n 1 | cut -f 1)
           test -n "$commit"
@@ -66,7 +75,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ env.GFARM_PREFIX }}
-          key: gfarm-globus-${{ matrix.os }}-${{ steps.gfarm.outputs.commit }}
+          key: gfarm-globus-${{ steps.gfarm.outputs.os }}-${{ steps.gfarm.outputs.commit }}
 
       - name: build and install Gfarm
         if: steps.cache-gfarm.outputs.cache-hit != 'true'
