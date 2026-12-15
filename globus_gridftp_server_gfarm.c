@@ -628,6 +628,23 @@ gfarm_delete_recursive(globus_gfs_operation_t op, const char *pathname)
 
 #endif  /* USE_GLOBUS_GFS_CMD_SITE_RDEL */
 
+/*
+ * the error of gfs_pio_close().  the message has the Gfarm error string,
+ * since the errno may not tell the reason, e.g. the close of a written
+ * file fails with "close delayed until read-only mode is disabled"
+ * (EINPROGRESS) in the read-only mode of gfmd since Gfarm 2.8.14.
+ * in that case, what was written is usually reflected after the
+ * read-only mode is disabled, but it is not guaranteed.
+ */
+static globus_result_t
+gfarm_close_error(const char *diag, gfarm_error_t e)
+{
+	char msg[256];
+
+	snprintf(msg, sizeof(msg), "%s: %s", diag, gfarm_error_string(e));
+	return (GlobusGFSErrorSystemError(msg, gfarm_error_to_errno(e)));
+}
+
 #ifdef USE_GLOBUS_GFS_CMD_TRNC
 static int
 gfarm_truncate(globus_gfs_operation_t op, const char *pathname,
@@ -652,11 +669,8 @@ gfarm_truncate(globus_gfs_operation_t op, const char *pathname,
 		    "gfarm_truncate:gfs_pio_truncate",
 		    gfarm_error_to_errno(e)));
 	}
-	if (e2 != GFARM_ERR_NO_ERROR) {
-		return (GlobusGFSErrorSystemError(
-		    "gfarm_truncate:gfs_pio_close",
-		    gfarm_error_to_errno(e)));
-	}
+	if (e2 != GFARM_ERR_NO_ERROR)
+		return (gfarm_close_error("gfarm_truncate:gfs_pio_close", e2));
 	uncache(pathname);
 	return (GLOBUS_SUCCESS);
 }
@@ -1041,8 +1055,8 @@ finish:
 		e = gfs_pio_close(gfarm_handle->gf);
 		if (e != GFARM_ERR_NO_ERROR &&
 		    gfarm_handle->save_result == GLOBUS_SUCCESS)
-			gfarm_handle->save_result = GlobusGFSErrorSystemError(
-			    "gfs_pio_close", gfarm_error_to_errno(e));
+			gfarm_handle->save_result = gfarm_close_error(
+			    "gfs_pio_close", e);
 
 		if (gfarm_handle->mtime >= 0) {
 			e = gfarm_utime(
