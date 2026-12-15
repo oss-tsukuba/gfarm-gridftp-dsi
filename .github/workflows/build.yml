@@ -15,141 +15,119 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  GFARM_PREFIX: /opt/gfarm
-
 jobs:
 
   build:
-    name: Build on ${{ matrix.os }} with Gfarm ${{ matrix.gfarm }}
+    name: Build and test on ${{ matrix.os }} with Gfarm ${{ matrix.gfarm }}
     runs-on: ubuntu-latest
-    container: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ "ubuntu:latest", "rockylinux/rockylinux:10" ]
+        os: [ ubuntu, rockylinux ]
         gfarm: [ "2.8" ]
 
     steps:
-      - name: install packages (Ubuntu)
-        if: startsWith(matrix.os, 'ubuntu')
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          apt-get update -q
-          apt-get install -y -q --no-install-recommends \
-            ca-certificates git gcc make pkgconf file netbase curl \
-            libssl-dev libpq-dev libsasl2-dev libglobus-gssapi-gsi-dev \
-            libglobus-gridftp-server-dev \
-            globus-gridftp-server-progs globus-gass-copy-progs \
-            globus-proxy-utils openssl
+      - name: checkout
+        uses: actions/checkout@v7
 
-      - name: install packages (Rocky Linux)
-        if: startsWith(matrix.os, 'rockylinux')
-        run: |
-          dnf -y -q install epel-release dnf-plugins-core
-          dnf config-manager --set-enabled crb
-          dnf -y -q install git gcc make pkgconf file which tar gzip \
-            hostname procps-ng \
-            openssl-devel libpq-devel cyrus-sasl-devel \
-            globus-gssapi-gsi-devel globus-gridftp-server-devel \
-            globus-gridftp-server-progs globus-gass-copy-progs \
-            globus-proxy-utils openssl
-
-      # Gfarm is built only when the commit of the branch or the OS release
-      # is changed
+      # the image is rebuilt when the commit of Gfarm is changed, and its
+      # packages are updated every week
       - name: get the commit of Gfarm
         id: gfarm
         env:
           GFARM_REF: ${{ matrix.gfarm }}
         run: |
-          . /etc/os-release
-          echo "os=$ID-$VERSION_ID" >> "$GITHUB_OUTPUT"
           commit=$(git ls-remote https://github.com/oss-tsukuba/gfarm.git \
             "refs/heads/$GFARM_REF" "refs/tags/$GFARM_REF" | head -n 1 | cut -f 1)
           test -n "$commit"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
 
-      - name: cache Gfarm
-        id: cache-gfarm
-        uses: actions/cache@v6
+      - name: set up docker buildx
+        uses: docker/setup-buildx-action@v4
+
+      # a container image with systemd, the packages, and Gfarm built from
+      # the source (.github/docker), cached in the GitHub Actions cache
+      - name: build the container image
+        uses: docker/build-push-action@v7
         with:
-          path: ${{ env.GFARM_PREFIX }}
-          key: gfarm-globus-${{ steps.gfarm.outputs.os }}-${{ steps.gfarm.outputs.commit }}
+          context: .github/docker
+          file: .github/docker/Dockerfile.${{ matrix.os }}
+          build-args: |
+            GFARM_COMMIT=${{ steps.gfarm.outputs.commit }}
+            PACKAGE_DATE=${{ steps.gfarm.outputs.week }}
+          pull: true
+          tags: dsi-ci
+          load: true
+          cache-from: type=gha,scope=dsi-ci-${{ matrix.os }}
+          cache-to: type=gha,mode=max,scope=dsi-ci-${{ matrix.os }}
 
-      - name: build and install Gfarm
-        if: steps.cache-gfarm.outputs.cache-hit != 'true'
-        env:
-          GFARM_COMMIT: ${{ steps.gfarm.outputs.commit }}
+      # systemd runs as PID 1 in the container
+      - name: start the container
         run: |
-          git init -q "$RUNNER_TEMP/gfarm"
-          cd "$RUNNER_TEMP/gfarm"
-          git fetch -q --depth 1 https://github.com/oss-tsukuba/gfarm.git \
-            "$GFARM_COMMIT"
-          git checkout -q FETCH_HEAD
-          # the DSI uses the GSI functions of libgfarm
-          ./configure -q --prefix="$GFARM_PREFIX" --disable-check-python-mod \
-            --with-globus
-          make -s -j"$(nproc)"
-          make -s install
-
-      - name: checkout
-        uses: actions/checkout@v7
+          docker run -d --name ci --hostname gfarm-ci --privileged \
+            --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
+            --tmpfs /run --tmpfs /run/lock \
+            -v "$GITHUB_WORKSPACE:/dsi" dsi-ci
+          for _ in $(seq 60); do
+            s=$(docker exec ci systemctl is-system-running || :)
+            case $s in running|degraded) break;; esac
+            sleep 1
+          done
+          echo "systemd: $s"
+          docker exec ci systemctl --failed --no-legend
 
       - name: build
         run: |
-          export PKG_CONFIG_PATH="$GFARM_PREFIX/lib/pkgconfig"
-          # install into the directory where globus-gridftp-server looks
-          ./configure \
-            --libdir="$(pkg-config --variable=libdir globus-gridftp-server)"
-          make CFLAGS="-O2 -Werror"
+          docker exec -w /dsi ci sh -exc '
+            export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig
+            # install into the directory where globus-gridftp-server looks
+            ./configure \
+              --libdir="$(pkg-config --variable=libdir globus-gridftp-server)"
+            make CFLAGS="-O2 -Werror"'
 
       # libgfarm and the libraries of Globus are loaded by the server
       - name: check undefined symbols
         run: |
-          LD_LIBRARY_PATH="$GFARM_PREFIX/lib" \
+          docker exec -w /dsi ci \
             ldd -r .libs/libglobus_gridftp_server_gfarm.so >ldd.out 2>&1
           cat ldd.out
           ! grep -i "undefined symbol" ldd.out
 
       - name: install
         run: |
-          libdir="$(pkg-config --variable=libdir globus-gridftp-server)"
-          make install DESTDIR="$RUNNER_TEMP/destdir"
-          test -x "$RUNNER_TEMP/destdir$libdir/libglobus_gridftp_server_gfarm.so.0.0.0"
-          test -L "$RUNNER_TEMP/destdir$libdir/libglobus_gridftp_server_gfarm.so"
-          make install
-          echo "$GFARM_PREFIX/lib" > /etc/ld.so.conf.d/gfarm.conf
-          ldconfig
+          docker exec -w /dsi ci sh -exc '
+            libdir="$(pkg-config --variable=libdir globus-gridftp-server)"
+            make install DESTDIR=/tmp/destdir
+            test -x "/tmp/destdir$libdir/libglobus_gridftp_server_gfarm.so.0.0.0"
+            test -L "/tmp/destdir$libdir/libglobus_gridftp_server_gfarm.so"
+            make install
+            ldconfig'
 
-      # a Gfarm file system of a single node in the private mode, with
-      # sharedsecret and GSI authentication (a test CA, a host certificate
-      # for gfmd, a service certificate for gfsd, and a user certificate),
-      # run as a user
-      - name: set up Gfarm
-        run: |
-          useradd -m ci
-          mkdir -p /etc/grid-security/gfsd
-          chown ci /etc/grid-security/gfsd
-          su ci -c "cd && . $GITHUB_WORKSPACE/.github/scripts/env.sh &&
-            sh $GITHUB_WORKSPACE/.github/scripts/setup-gsi.sh &&
-            sh $GITHUB_WORKSPACE/.github/scripts/setup-gfarm.sh"
+      # Gfarm (gfmd with PostgreSQL, and gfsd) with sharedsecret and GSI
+      # authentication, and the systemd service of globus-gridftp-server
+      # with the DSI, installed as root
+      - name: set up Gfarm and globus-gridftp-server
+        run: docker exec ci sh /dsi/.github/scripts/setup-gfarm.sh
 
       # anonymous access, and the DSI uses sharedsecret authentication
       - name: test transfer by anonymous access
-        run: |
-          su ci -c "cd && . $GITHUB_WORKSPACE/.github/scripts/env.sh &&
-            sh $GITHUB_WORKSPACE/.github/scripts/test-transfer.sh"
+        run: docker exec ci su anon -c "sh /dsi/.github/scripts/test-transfer.sh"
 
       # gsiftp, and the DSI uses GSI authentication with the delegated
       # credential
       - name: test transfer by GSI authentication
-        run: |
-          su ci -c "cd && . $GITHUB_WORKSPACE/.github/scripts/env.sh &&
-            sh $GITHUB_WORKSPACE/.github/scripts/test-gsi.sh"
+        run: docker exec ci su ci -c "sh /dsi/.github/scripts/test-gsi.sh"
 
       - name: build with the experimental commands
         run: |
-          make clean
-          make CFLAGS="-O2 -Werror -Wno-error=cpp \
-            -DUSE_GLOBUS_GFS_CMD_TRNC -DUSE_GLOBUS_GFS_CMD_SITE_RDEL"
+          docker exec -w /dsi ci sh -exc '
+            make clean
+            make CFLAGS="-O2 -Werror -Wno-error=cpp \
+              -DUSE_GLOBUS_GFS_CMD_TRNC -DUSE_GLOBUS_GFS_CMD_SITE_RDEL"'
+
+      - name: logs
+        if: failure()
+        run: |
+          docker exec ci journalctl --no-pager -t gfmd -t gfsd | tail -n 200 || :
+          docker exec ci cat /var/log/gridftp.log || :

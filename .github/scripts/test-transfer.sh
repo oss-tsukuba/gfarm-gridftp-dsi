@@ -1,28 +1,13 @@
 #!/bin/sh
-# tests of globus-gridftp-server with the Gfarm DSI, by anonymous access.
+# tests of globus-gridftp-server with the Gfarm DSI by anonymous access,
+# run as the user to which anonymous access is mapped (setup-gfarm.sh).
 # the DSI accesses Gfarm by sharedsecret authentication.
 set -eu
 
-GFARM_CONFIG_FILE=$HOME/gfarm/etc/gfarm2.conf
-export GFARM_CONFIG_FILE
-port=2811
-url=ftp://localhost:$port
-dir=/dsi-test
+url=ftp://$(hostname):2811
+dir=/tmp/dsi-test
 tmp=$(mktemp -d)
-log=$tmp/server.log
-server_pid=
-
-cleanup() {
-	status=$?
-	[ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null || :
-	if [ $status -ne 0 ]; then
-		echo "=== globus-gridftp-server log ==="
-		cat "$log" || :
-	fi
-	rm -rf "$tmp"
-	exit $status
-}
-trap cleanup 0
+trap 'rm -rf "$tmp"' 0
 
 fail() {
 	echo "FAIL: $*" >&2
@@ -42,22 +27,6 @@ ftp_quote() {
 	eval curl -sS --user anonymous:dsi-test "\"$url/\"" "$q" -o /dev/null
 }
 
-# Gfarm for the DSI: sharedsecret authentication only
-printf '%s\n' "auth disable gsi *" "auth disable gsi_auth *" \
-	"include $GFARM_CONFIG_FILE" >"$tmp/gfarm2.conf"
-
-GFARM_CONFIG_FILE=$tmp/gfarm2.conf \
-	globus-gridftp-server -aa -anonymous-user "$(id -un)" -p $port \
-	-control-interface 127.0.0.1 -dsi gfarm -debug \
-	-log-level error,warn,info >"$log" 2>&1 &
-server_pid=$!
-i=0
-until curl -s --user anonymous:dsi-test "$url/" -o /dev/null; do
-	i=$((i + 1))
-	[ $i -le 30 ] || fail "globus-gridftp-server does not start"
-	sleep 1
-done
-
 gfrm -rf "$dir" 2>/dev/null || :
 
 head -c 0 /dev/zero >"$tmp/empty"
@@ -70,6 +39,8 @@ for f in empty small large; do
 		fail "upload $f"
 	gfexport "$dir/$f" | cmp - "$tmp/$f" || fail "content of $f in Gfarm"
 done
+[ "$(gfls -l "$dir/small" | awk '{ print $3 }')" = "$(id -un)" ] ||
+	fail "owner: $(gfls -l "$dir/small")"
 pass "upload"
 
 # download
@@ -132,4 +103,5 @@ ftp_quote "RMD $dir" 2>/dev/null &&
 	fail "RMD of a non-empty directory succeeds"
 pass "errors"
 
+gfrm -rf "$dir"
 echo "all tests passed"

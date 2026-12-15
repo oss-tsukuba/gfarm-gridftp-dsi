@@ -1,26 +1,56 @@
 #!/bin/sh
-# set up a Gfarm file system of a single node in the private mode
-# (gfmd with no metadata backend, and gfsd) for the user running this,
-# with sharedsecret and GSI authentication.
-# run setup-gsi.sh before this, with X509_CERT_DIR in the environment.
+# set up a Gfarm file system of a single node with systemd, as root:
+# gfmd with PostgreSQL, and gfsd, with sharedsecret and GSI
+# authentication, and globus-gridftp-server with the DSI.
+# users:
+#	ci	the administrator of Gfarm, with the DN of the user
+#		certificate; accesses Gfarm by GSI only (no shared key,
+#		and sharedsecret is disabled in ~/.gfarm2rc)
+#	anon	the user of anonymous access of GridFTP; accesses Gfarm by
+#		sharedsecret
 set -eux
 
-prefix=$HOME/gfarm
-user_dn=$(cat "$HOME/gsi/user_dn")
+gsiuser=ci
+anonuser=anon
+here=$(cd "$(dirname "$0")" && pwd)
 
-# -N: gfmd is started below with its certificate
-config-gfarm -N -S -b none -a sharedsecret -a gsi -A "$(id -un)" \
-	-D "$user_dn" --prefix "$prefix" -m 10601
+for u in _gfarmmd _gfarmfs $gsiuser $anonuser; do
+	id "$u" >/dev/null 2>&1 || useradd -m "$u"
+done
+# to check the authentication methods in the logs of gfmd and gfsd
+usermod -a -G systemd-journal "$gsiuser"
 
-# the host certificate of gfmd for GSI (gfsd uses the service
-# certificate in /etc/grid-security/gfsd)
-X509_USER_CERT=$HOME/gsi/hostcert.pem X509_USER_KEY=$HOME/gsi/hostkey.pem \
-	"$prefix/etc/init.d/gfmd" start
+sh "$here/setup-gsi.sh" "$gsiuser"
+gsihome=$(getent passwd $gsiuser | cut -d: -f6)
+user_dn=$(openssl x509 -noout -subject -nameopt compat \
+	-in "$gsihome/.globus/usercert.pem" | sed 's/^subject=//')
 
-config-gfsd -S --prefix "$prefix" -p 10600 -h localhost "$prefix/spool"
+echo "auth disable sharedsecret *" >"$gsihome/.gfarm2rc"
+chown "$gsiuser" "$gsihome/.gfarm2rc"
 
-GFARM_CONFIG_FILE=$prefix/etc/gfarm2.conf
-export GFARM_CONFIG_FILE
-gfhost -lv
-gfdf
-gfuser -l
+config-gfarm -a sharedsecret -a gsi -A "$gsiuser" -D "$user_dn"
+for u in _gfarmmd _gfarmfs $anonuser; do
+	su "$u" -c "gfkey -f -p 31536000"
+done
+config-gfsd
+
+su "$gsiuser" -c "grid-proxy-init -q -hours 2"
+su "$gsiuser" -c "gfhost -c -a $(gfarm.arch.guess) -p 600 -n $(nproc) \
+	$(hostname)"
+systemctl start gfsd
+su "$gsiuser" -c "gfuser -c $anonuser $anonuser / '' &&
+	gfmkdir /tmp && gfchmod 1777 /tmp &&
+	gfhost -lv && gfdf && gfuser -l"
+
+# globus-gridftp-server (the systemd service of the package) with the DSI,
+# and anonymous access mapped to $anonuser
+mkdir -p /etc/gridftp.d
+cat >/etc/gridftp.d/gfarm <<__EOF__
+load_dsi_module gfarm
+allow_anonymous 1
+anonymous_user $anonuser
+log_single /var/log/gridftp.log
+log_level ERROR,WARN,INFO
+__EOF__
+systemctl restart globus-gridftp-server
+systemctl is-active globus-gridftp-server

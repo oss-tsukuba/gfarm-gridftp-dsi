@@ -1,0 +1,24 @@
+# a container with systemd, the packages to build and test the DSI, and
+# Gfarm built from the source
+FROM ubuntu:latest
+
+# changed to update the packages (the workflow gives the week)
+ARG PACKAGE_DATE
+ARG DEBIAN_FRONTEND=noninteractive
+RUN echo "$PACKAGE_DATE" \
+ && apt-get update -q \
+ && apt-get install -y -q --no-install-recommends \
+    systemd systemd-sysv dbus \
+    ca-certificates git gcc make pkgconf file netbase curl openssl \
+    libssl-dev libpq-dev libsasl2-dev libglobus-gssapi-gsi-dev \
+    libglobus-gridftp-server-dev \
+    globus-gridftp-server-progs globus-gass-copy-progs \
+    globus-proxy-utils postgresql \
+ && apt-get clean \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY build-gfarm.sh /tmp/
+ARG GFARM_COMMIT
+RUN sh /tmp/build-gfarm.sh "$GFARM_COMMIT"
+
+CMD ["/sbin/init"]

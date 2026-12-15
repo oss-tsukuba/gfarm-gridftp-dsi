@@ -1,30 +1,17 @@
 #!/bin/sh
-# tests of globus-gridftp-server with the Gfarm DSI, by GSI authentication.
-# the DSI accesses Gfarm by GSI authentication with the credential
-# delegated by the client, since sharedsecret authentication is disabled
-# for it.  run setup-gsi.sh and setup-gfarm.sh before this, with
-# X509_CERT_DIR=$HOME/gsi/certificates in the environment.
+# tests of globus-gridftp-server with the Gfarm DSI by GSI authentication,
+# run as the user of the user certificate (setup-gfarm.sh).  the user has
+# no shared key, and sharedsecret is disabled, thus the DSI accesses Gfarm
+# by GSI authentication with the credential delegated by the client.
 set -eu
 
-port=2812
-url=gsiftp://$(hostname):$port
-dir=/dsi-gsi-test
-user_dn=$(cat "$HOME/gsi/user_dn")
+url=gsiftp://$(hostname):2811
+dir=/tmp/dsi-gsi-test
+user_dn=$(grid-proxy-info -identity 2>/dev/null ||
+	openssl x509 -noout -subject -nameopt compat \
+	-in "$HOME/.globus/usercert.pem" | sed 's/^subject=//')
 tmp=$(mktemp -d)
-log=$tmp/server.log
-server_pid=
-
-cleanup() {
-	status=$?
-	[ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null || :
-	if [ $status -ne 0 ]; then
-		echo "=== globus-gridftp-server log ==="
-		cat "$log" || :
-	fi
-	rm -rf "$tmp"
-	exit $status
-}
-trap cleanup 0
+trap 'rm -rf "$tmp"' 0
 
 fail() {
 	echo "FAIL: $*" >&2
@@ -35,31 +22,8 @@ pass() {
 	echo "PASS: $*"
 }
 
-# Gfarm for the DSI: GSI authentication only
-printf '%s\n' "auth disable sharedsecret *" \
-	"include $HOME/gfarm/etc/gfarm2.conf" >"$tmp/gfarm2.conf"
-
-# the server uses the host certificate, and maps the user by grid-mapfile
-X509_USER_CERT=$HOME/gsi/hostcert.pem X509_USER_KEY=$HOME/gsi/hostkey.pem \
-	GRIDMAP=$HOME/gsi/grid-mapfile GFARM_CONFIG_FILE=$tmp/gfarm2.conf \
-	globus-gridftp-server -p $port -dsi gfarm -debug \
-	-log-level error,warn,info >"$log" 2>&1 &
-server_pid=$!
-
-GFARM_CONFIG_FILE=$HOME/gfarm/etc/gfarm2.conf
-export GFARM_CONFIG_FILE
 grid-proxy-init -q -hours 1 || fail "grid-proxy-init"
-
-i=0
-until globus-url-copy -list "$url/" >/dev/null 2>&1; do
-	i=$((i + 1))
-	[ $i -le 30 ] || fail "globus-gridftp-server does not start"
-	sleep 1
-done
-grep -q "gfarm_gsi_client_cred_name: $user_dn" "$log" ||
-	fail "the DSI does not use the delegated credential"
-pass "the DSI uses the delegated credential of $user_dn"
-
+since=$(date '+%Y-%m-%d %H:%M:%S')
 gfrm -rf "$dir" 2>/dev/null || :
 
 echo hello >"$tmp/small"
@@ -98,9 +62,20 @@ for f in small large large.p; do
 done
 pass "list"
 
-# a DN which is not in grid-mapfile (the service certificate of gfsd)
-X509_USER_PROXY= X509_USER_CERT=/etc/grid-security/gfsd/gfsdcert.pem \
-	X509_USER_KEY=/etc/grid-security/gfsd/gfsdkey.pem \
+# the DSI used the delegated credential, and gfmd and gfsd authenticated
+# the user only by GSI
+grep -q "gfarm_gsi_client_cred_name: $user_dn" /var/log/gridftp.log ||
+	fail "the DSI does not use the delegated credential"
+journalctl --no-pager -q -t gfmd -t gfsd --since "$since" >"$tmp/journal"
+grep -q "($(id -un)@[^)]*) authenticated: auth=gsi " "$tmp/journal" ||
+	fail "no GSI authentication of $(id -un) in gfmd and gfsd"
+grep "($(id -un)@[^)]*) authenticated: auth=sharedsecret" "$tmp/journal" &&
+	fail "sharedsecret authentication of $(id -un)"
+pass "the DSI uses GSI authentication with the delegated credential"
+
+# a DN which is not in grid-mapfile
+X509_USER_PROXY= X509_USER_CERT=$HOME/.globus/other/usercert.pem \
+	X509_USER_KEY=$HOME/.globus/other/userkey.pem \
 	globus-url-copy "$url$dir/small" "file://$tmp/x" >"$tmp/err" 2>&1 &&
 	fail "access by a DN not in grid-mapfile"
 grep -qi "gridmap\|authoriz\|530" "$tmp/err" ||
