@@ -1,0 +1,23 @@
+# a container with systemd, the packages to build and test the DSI, and
+# Gfarm built from the source
+FROM rockylinux/rockylinux:10
+
+# changed to update the packages (the workflow gives the week)
+ARG PACKAGE_DATE
+RUN echo "$PACKAGE_DATE" \
+ && dnf -y -q install epel-release dnf-plugins-core \
+ && dnf config-manager --set-enabled crb \
+ && dnf -y -q install \
+    systemd procps-ng hostname which tar gzip \
+    git gcc make pkgconf file curl openssl \
+    openssl-devel libpq-devel cyrus-sasl-devel \
+    globus-gssapi-gsi-devel globus-gridftp-server-devel \
+    globus-gridftp-server-progs globus-gass-copy-progs \
+    globus-proxy-utils postgresql-server \
+ && dnf clean all
+
+COPY build-gfarm.sh /tmp/
+ARG GFARM_COMMIT
+RUN sh /tmp/build-gfarm.sh "$GFARM_COMMIT"
+
+CMD ["/usr/sbin/init"]
