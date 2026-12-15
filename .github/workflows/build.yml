@@ -1,0 +1,127 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+# a new push to the same branch or pull request cancels the old run
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GFARM_PREFIX: /opt/gfarm
+
+jobs:
+
+  build:
+    name: Build on ${{ matrix.os }} with Gfarm ${{ matrix.gfarm }}
+    runs-on: ubuntu-latest
+    container: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ "ubuntu:latest", "rockylinux/rockylinux:10" ]
+        gfarm: [ "2.8" ]
+
+    steps:
+      - name: install packages (Ubuntu)
+        if: startsWith(matrix.os, 'ubuntu')
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update -q
+          apt-get install -y -q --no-install-recommends \
+            ca-certificates git gcc make pkgconf file netbase curl \
+            libssl-dev libpq-dev libsasl2-dev libglobus-gssapi-gsi-dev \
+            libglobus-gridftp-server-dev \
+            globus-gridftp-server-progs globus-gass-copy-progs
+
+      - name: install packages (Rocky Linux)
+        if: startsWith(matrix.os, 'rockylinux')
+        run: |
+          dnf -y -q install epel-release dnf-plugins-core
+          dnf config-manager --set-enabled crb
+          dnf -y -q install git gcc make pkgconf file which tar gzip \
+            hostname procps-ng \
+            openssl-devel libpq-devel cyrus-sasl-devel \
+            globus-gssapi-gsi-devel globus-gridftp-server-devel \
+            globus-gridftp-server-progs globus-gass-copy-progs
+
+      # Gfarm is built only when the commit of the branch is changed
+      - name: get the commit of Gfarm
+        id: gfarm
+        env:
+          GFARM_REF: ${{ matrix.gfarm }}
+        run: |
+          commit=$(git ls-remote https://github.com/oss-tsukuba/gfarm.git \
+            "refs/heads/$GFARM_REF" "refs/tags/$GFARM_REF" | head -n 1 | cut -f 1)
+          test -n "$commit"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: cache Gfarm
+        id: cache-gfarm
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.GFARM_PREFIX }}
+          key: gfarm-globus-${{ matrix.os }}-${{ steps.gfarm.outputs.commit }}
+
+      - name: build and install Gfarm
+        if: steps.cache-gfarm.outputs.cache-hit != 'true'
+        env:
+          GFARM_COMMIT: ${{ steps.gfarm.outputs.commit }}
+        run: |
+          git init -q "$RUNNER_TEMP/gfarm"
+          cd "$RUNNER_TEMP/gfarm"
+          git fetch -q --depth 1 https://github.com/oss-tsukuba/gfarm.git \
+            "$GFARM_COMMIT"
+          git checkout -q FETCH_HEAD
+          # the DSI uses the GSI functions of libgfarm
+          ./configure -q --prefix="$GFARM_PREFIX" --disable-check-python-mod \
+            --with-globus
+          make -s -j"$(nproc)"
+          make -s install
+
+      - name: checkout
+        uses: actions/checkout@v7
+
+      - name: build
+        run: |
+          export PKG_CONFIG_PATH="$GFARM_PREFIX/lib/pkgconfig"
+          # install into the directory where globus-gridftp-server looks
+          ./configure \
+            --libdir="$(pkg-config --variable=libdir globus-gridftp-server)"
+          make CFLAGS="-O2 -Werror"
+
+      # libgfarm and the libraries of Globus are loaded by the server
+      - name: check undefined symbols
+        run: |
+          LD_LIBRARY_PATH="$GFARM_PREFIX/lib" \
+            ldd -r .libs/libglobus_gridftp_server_gfarm.so >ldd.out 2>&1
+          cat ldd.out
+          ! grep -i "undefined symbol" ldd.out
+
+      - name: install
+        run: |
+          libdir="$(pkg-config --variable=libdir globus-gridftp-server)"
+          make install DESTDIR="$RUNNER_TEMP/destdir"
+          test -x "$RUNNER_TEMP/destdir$libdir/libglobus_gridftp_server_gfarm.so.0.0.0"
+          test -L "$RUNNER_TEMP/destdir$libdir/libglobus_gridftp_server_gfarm.so"
+          make install
+          echo "$GFARM_PREFIX/lib" > /etc/ld.so.conf.d/gfarm.conf
+          ldconfig
+
+      # a Gfarm file system of a single node in the private mode,
+      # and globus-gridftp-server with anonymous access, as a user
+      - name: test transfer
+        run: |
+          useradd -m ci
+          su ci -c "export PATH=$GFARM_PREFIX/bin:$GFARM_PREFIX/sbin:\$PATH
+            cd && sh $GITHUB_WORKSPACE/.github/scripts/setup-gfarm.sh &&
+            sh $GITHUB_WORKSPACE/.github/scripts/test-transfer.sh"
+
+      - name: build with the experimental commands
+        run: |
+          make clean
+          make CFLAGS="-O2 -Werror -Wno-error=cpp \
+            -DUSE_GLOBUS_GFS_CMD_TRNC -DUSE_GLOBUS_GFS_CMD_SITE_RDEL"
