@@ -1,5 +1,6 @@
 #!/bin/sh
-# tests of globus-gridftp-server with the Gfarm DSI, by anonymous access
+# tests of globus-gridftp-server with the Gfarm DSI, by anonymous access.
+# the DSI accesses Gfarm by sharedsecret authentication.
 set -eu
 
 GFARM_CONFIG_FILE=$HOME/gfarm/etc/gfarm2.conf
@@ -41,7 +42,12 @@ ftp_quote() {
 	eval curl -sS --user anonymous:dsi-test "\"$url/\"" "$q" -o /dev/null
 }
 
-globus-gridftp-server -aa -anonymous-user "$(id -un)" -p $port \
+# Gfarm for the DSI: sharedsecret authentication only
+printf '%s\n' "auth disable gsi *" "auth disable gsi_auth *" \
+	"include $GFARM_CONFIG_FILE" >"$tmp/gfarm2.conf"
+
+GFARM_CONFIG_FILE=$tmp/gfarm2.conf \
+	globus-gridftp-server -aa -anonymous-user "$(id -un)" -p $port \
 	-control-interface 127.0.0.1 -dsi gfarm -debug \
 	-log-level error,warn,info >"$log" 2>&1 &
 server_pid=$!

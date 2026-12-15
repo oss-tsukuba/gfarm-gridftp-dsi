@@ -35,7 +35,8 @@ jobs:
             ca-certificates git gcc make pkgconf file netbase curl \
             libssl-dev libpq-dev libsasl2-dev libglobus-gssapi-gsi-dev \
             libglobus-gridftp-server-dev \
-            globus-gridftp-server-progs globus-gass-copy-progs
+            globus-gridftp-server-progs globus-gass-copy-progs \
+            globus-proxy-utils openssl
 
       - name: install packages (Rocky Linux)
         if: startsWith(matrix.os, 'rockylinux')
@@ -46,7 +47,8 @@ jobs:
             hostname procps-ng \
             openssl-devel libpq-devel cyrus-sasl-devel \
             globus-gssapi-gsi-devel globus-gridftp-server-devel \
-            globus-gridftp-server-progs globus-gass-copy-progs
+            globus-gridftp-server-progs globus-gass-copy-progs \
+            globus-proxy-utils openssl
 
       # Gfarm is built only when the commit of the branch is changed
       - name: get the commit of Gfarm
@@ -111,14 +113,31 @@ jobs:
           echo "$GFARM_PREFIX/lib" > /etc/ld.so.conf.d/gfarm.conf
           ldconfig
 
-      # a Gfarm file system of a single node in the private mode,
-      # and globus-gridftp-server with anonymous access, as a user
-      - name: test transfer
+      # a Gfarm file system of a single node in the private mode, with
+      # sharedsecret and GSI authentication (a test CA, a host certificate
+      # for gfmd, a service certificate for gfsd, and a user certificate),
+      # run as a user
+      - name: set up Gfarm
         run: |
           useradd -m ci
-          su ci -c "export PATH=$GFARM_PREFIX/bin:$GFARM_PREFIX/sbin:\$PATH
-            cd && sh $GITHUB_WORKSPACE/.github/scripts/setup-gfarm.sh &&
+          mkdir -p /etc/grid-security/gfsd
+          chown ci /etc/grid-security/gfsd
+          su ci -c "cd && . $GITHUB_WORKSPACE/.github/scripts/env.sh &&
+            sh $GITHUB_WORKSPACE/.github/scripts/setup-gsi.sh &&
+            sh $GITHUB_WORKSPACE/.github/scripts/setup-gfarm.sh"
+
+      # anonymous access, and the DSI uses sharedsecret authentication
+      - name: test transfer by anonymous access
+        run: |
+          su ci -c "cd && . $GITHUB_WORKSPACE/.github/scripts/env.sh &&
             sh $GITHUB_WORKSPACE/.github/scripts/test-transfer.sh"
+
+      # gsiftp, and the DSI uses GSI authentication with the delegated
+      # credential
+      - name: test transfer by GSI authentication
+        run: |
+          su ci -c "cd && . $GITHUB_WORKSPACE/.github/scripts/env.sh &&
+            sh $GITHUB_WORKSPACE/.github/scripts/test-gsi.sh"
 
       - name: build with the experimental commands
         run: |
